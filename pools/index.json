@@ -15,6 +15,10 @@
     "cm": 22
   },
   {
+    "file": "cm23_teams.json",
+    "label": "CM23 teams (500 teams, set the race manually)"
+  },
+  {
     "file": "cm21_midrange_teams.json",
     "label": "CM21 midrange teams (100 teams)",
     "cm": 21
