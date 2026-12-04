@@ -195,7 +195,8 @@ export function eligibleSkills({ uma, race, inheritedUniques = [], ownUnique = n
   for (const key of Object.keys(SKILL_DATA)) {
     const id = Number(key);
     if (blocked.has(id)) continue;
-    if (data(key).grade < 0 || id === own || key.length === 9) continue;
+    // Evolved skills (9 digits; no `need` in the data) can't be bought.
+    if (data(key).need === undefined || data(key).grade < 0 || id === own || key.length === 9) continue;
     if (groupOf(id) === 20205 && !runaway) continue;
     if (isSkill(id) && skillIsInherited(id) && !inherited.has(id)) continue;
     if (golds && isGold(id) && !golds.has(id)) continue;

@@ -1,11 +1,18 @@
-// Generate skill-data.js: what the skill optimizer needs to know about every buyable skill.
+// Generate skill-data.js: what the site needs to know about every buyable skill and every evolved
+// skill.
 //
-//   node tools/gen-skill-data.mjs <hakuraku checkout> <GlobalSim checkout>
+//   node tools/gen-skill-data.mjs <copy of the Global master.mdb> [skill table, default skill-table.json]
 //
-// For each skill in the GlobalSim catalog that has an SP cost:
-//   need     SP to buy it on its own (hakuraku umdb: SingleModeSkillNeedPoint, MIT)
-//   rarity   1 white / normal, 2 gold, ... (hakuraku umdb Skill.rarity)
-//   grade    Skill.grade_value; negative for the "×" self-penalty skills
+// The skill table is the engine table the site races with (skill-table.json = GlobalSim's
+// data/global-skill-data.json; see skill-table.js for refreshing it). Its ids are also written out
+// as TABLE_SKILL_IDS, the skills the site can race.
+//
+// master.mdb (the Global client's SQLite master data) is read with the sqlite3 CLI (master-mdb.mjs).
+// For each skill in the GlobalSim catalog that has an SP cost on Global, or is a Global evolved skill:
+//   need     SP to buy it on its own (master.mdb single_mode_skill_need_point). Absent for evolved
+//            skills: they can't be bought, a card's own skill evolves into them.
+//   rarity   1 white / normal, 2 gold, ..., 6 evolved (master.mdb skill_data.rarity)
+//   grade    skill_data.grade_value; negative for the "×" self-penalty skills
 //   lower    the next tier down that this skill upgrades, or absent. Within a group (id / 10),
 //            the non-negative skills are ordered by rarity, then ○ before ◎ (◎ has the lower id), as
 //            umalator does (uma-tools components/SkillList.tsx skillGroups/costForId); each skill's
@@ -15,20 +22,25 @@
 //   debuff   1 when every effect targets only other runners (skill-targets.js isDebuff), e.g.
 //            Subdued / Hesitant / Frenzied ..., Intimidate. Skills that also buff the uma (Speed Eater,
 //            Stamina Siphon, ...) are not debuffs. Absent otherwise.
+//   evolves  evolved skills only: the skill it evolves from and replaces in the runner's list
+//            (master.mdb: the card's awakening skill at the evolved skill's rank; see
+//            master-mdb.mjs evolvedSkills)
+//   card     evolved skills only: the card (outfit) id whose skill it is
+//            (master.mdb skill_upgrade_description.card_id)
 //   options  when the skill can possibly activate, as static conditions: an array of options
 //            (OR), each an array of [key, op, value] terms (AND). null = no static restriction.
-//            From GlobalSim data/skill_data.json: alternatives x (condition '@' branches) x
+//            From the skill table: alternatives x (condition '@' branches) x
 //            (precondition '@' branches), keeping only terms decidable before the race (see
 //            STATIC_KEYS). An option whose terms are all true for the uma + race means "possible".
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gunzipSync } from 'node:zlib';
 import { isDebuff } from '../skill-targets.js';
+import { evolvedSkills, queryMaster } from './master-mdb.mjs';
 
 const site = join(dirname(fileURLToPath(import.meta.url)), '..');
-const [hakuraku, globalsim] = process.argv.slice(2);
-if (!hakuraku || !globalsim) throw new Error('usage: node tools/gen-skill-data.mjs <hakuraku checkout> <GlobalSim checkout>');
+const [mdb, tablePath = join(site, 'skill-table.json')] = process.argv.slice(2);
+if (!mdb) throw new Error('usage: node tools/gen-skill-data.mjs <copy of the Global master.mdb> [skill table json]');
 
 // Keys decidable from the uma and the race conditions alone (the engine's encodings, see
 // GlobalSim src/activation_conditions.rs and race_parameters.rs; documented in skill-data.js).
@@ -39,47 +51,15 @@ const STATIC_KEYS = new Set([
   'rotation', 'season', 'weather', 'ground_condition', 'time', 'grade', 'motivation',
 ]);
 
-// ---- hakuraku umdb: costs, rarity, grade ----
-function* fields(buf) {
-  let i = 0;
-  const varint = () => {
-    let r = 0n, s = 0n;
-    for (;;) { const b = buf[i++]; r |= BigInt(b & 0x7f) << s; if (!(b & 0x80)) return r; s += 7n; }
-  };
-  while (i < buf.length) {
-    const key = Number(varint());
-    const num = key >> 3, wire = key & 7;
-    if (wire === 0) yield [num, wire, varint()];
-    else if (wire === 2) { const n = Number(varint()); yield [num, wire, buf.subarray(i, i + n)]; i += n; }
-    else if (wire === 1) i += 8;
-    else if (wire === 5) i += 4;
-    else throw new Error(`unsupported wire type ${wire}`);
-  }
-}
-const zigzag = (v) => Number((v >> 1n) ^ -(v & 1n)); // sint32
-const umdb = gunzipSync(readFileSync(join(hakuraku, 'public/data/umdb.binarypb.gz')));
-const need = new Map();
-const meta = new Map();
-for (const [num, wire, value] of fields(umdb)) {
-  if (wire !== 2) continue;
-  if (num === 13) { // SingleModeSkillNeedPoint { id = 1, need_skill_point = 2 }
-    let id, points;
-    for (const [n, , v] of fields(value)) { if (n === 1) id = Number(v); if (n === 2) points = Number(v); }
-    if (id) need.set(id, points);
-  } else if (num === 7) { // Skill { id = 1, grade_value = 3 (sint32), rarity = 5 }
-    let id, grade = 0, rarity;
-    for (const [n, w, v] of fields(value)) {
-      if (w !== 0) continue;
-      if (n === 1) id = Number(v);
-      if (n === 3) grade = zigzag(v);
-      if (n === 5) rarity = Number(v);
-    }
-    if (id) meta.set(id, { grade, rarity });
-  }
-}
+// ---- master.mdb: costs, rarity, grade, evolutions ----
+const need = new Map(queryMaster(mdb, 'SELECT id, need_skill_point FROM single_mode_skill_need_point')
+  .map((r) => [r.id, r.need_skill_point]));
+const meta = new Map(queryMaster(mdb, 'SELECT id, rarity, grade_value FROM skill_data')
+  .map((r) => [r.id, { rarity: r.rarity, grade: r.grade_value }]));
+const evolved = evolvedSkills(mdb); // evolved id -> { card, base }
 
-// ---- GlobalSim skill conditions ----
-const skillData = JSON.parse(readFileSync(join(globalsim, 'data/skill_data.json'), 'utf8'));
+// ---- skill conditions, from the engine table the site races with ----
+const skillData = JSON.parse(readFileSync(tablePath, 'utf8'));
 const TERM = /^([a-z_0-9]+)(==|!=|>=|<=|>|<)(-?\d+(?:\.\d+)?)$/;
 const staticTerms = (conjunction) => conjunction.split('&').map((part) => part.match(TERM))
   .filter((m) => m && STATIC_KEYS.has(m[1])).map((m) => [m[1], m[2], Number(m[3])]);
@@ -121,9 +101,10 @@ for (const ids of groups.values()) {
 }
 const out = {};
 for (const id of catalog) {
-  if (!need.has(id)) continue; // no SP cost: not buyable (e.g. not on Global yet)
+  const evolution = evolved.get(id);
+  if (!need.has(id) && !evolution) continue; // no SP cost and not evolved: a unique, or not on Global yet
   const { grade = 0, rarity = 1 } = meta.get(id) ?? {};
-  const entry = { need: need.get(id), rarity, grade };
+  const entry = evolution ? { rarity, grade, evolves: evolution.base, card: evolution.card } : { need: need.get(id), rarity, grade };
   if (isDebuff(skillData[String(id)]?.alternatives)) entry.debuff = 1;
   const lower = lowerTier.get(id);
   if (lower) entry.lower = lower;
@@ -133,8 +114,10 @@ for (const id of catalog) {
 }
 
 writeFileSync(join(site, 'skill-data.js'),
-  '// Generated by tools/gen-skill-data.mjs from hakuraku umdb (MIT) and GlobalSim data/skill_data.json. Do not edit.\n'
-  + '// skill id -> { need, rarity, grade, lower?, debuff?, options? } (see the tool for field meanings).\n'
+  '// Generated by tools/gen-skill-data.mjs from the Global master.mdb and the engine skill table skill-table.json. Do not edit.\n'
+  + '// skill id -> { need, rarity, grade, lower?, debuff?, options? } for buyable skills, and\n'
+  + '// { rarity: 6, grade, evolves, card, debuff?, options? } for evolved skills (no need: they can\'t be bought).\n'
+  + '// evolves = the skill it evolves from and replaces; card = the outfit it belongs to. See the tool for details.\n'
   + '// options: static activation conditions, [[[key, op, value], ...], ...] = OR of ANDs; absent = always possible.\n'
   + '// Value encodings (GlobalSim engine): running_style 1 Front (Runaway also matches 1), 2 Pace, 3 Late, 4 End;\n'
   + '// distance_type 1 Sprint..4 Long; ground_type 1 Turf 2 Dirt; rotation = course turn (1 right, 2 left, 4 straight);\n'
@@ -142,7 +125,9 @@ writeFileSync(join(site, 'skill-data.js'),
   + '// ground_condition 1 Firm 2 Good 3 Soft 4 Heavy (Global names); time 1 Morning 2 Midday 3 Evening 4 Night;\n'
   + '// grade 100 = G1; motivation = mood + 3 (Champions Meeting: 5); is_basis_distance 1 when distance % 400 == 0;\n'
   + '// base_speed etc. = the uma\'s stats; track_id / course_distance from the course.\n'
-  + `export const SKILL_DATA = ${JSON.stringify(out)};\n`);
+  + `export const SKILL_DATA = ${JSON.stringify(out)};\n`
+  + '// The skills in skill-table.json: the only ones a race can use.\n'
+  + `export const TABLE_SKILL_IDS = new Set(${JSON.stringify(Object.keys(skillData).map(Number).sort((a, b) => a - b))});\n`);
 const counts = Object.values(out);
-console.log(`${counts.length} buyable skills; ${counts.filter((s) => s.options).length} with static conditions; `
+console.log(`${counts.filter((s) => s.need !== undefined).length} buyable skills, ${counts.filter((s) => s.evolves).length} evolved; ${counts.filter((s) => s.options).length} with static conditions; `
   + `${counts.filter((s) => s.lower).length} upgrades; ${counts.filter((s) => s.grade < 0).length} negative; ${counts.filter((s) => s.debuff).length} debuffs`);

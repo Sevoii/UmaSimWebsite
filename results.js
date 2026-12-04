@@ -4,6 +4,7 @@ import {
 import { skillLabel } from './globalsim/index.js';
 import { escapeHtml as esc, portraitUrl } from './team-picker.js';
 import { skillIconUrl } from './uma-editor.js';
+import { isEvolvedId } from './skill-ids.js';
 
 const pct = (v) => `${(v * 100).toFixed(1)}%`;
 const signed = (v) => `${v >= 0 ? '+' : ''}${(v * 100).toFixed(1)}`;
@@ -181,7 +182,7 @@ export function renderResults(container, run) {
               const strip = !t.binCount ? ''
                 : `<div class="uc-skill-strip" data-team="${i}" data-runner="${k}" data-skill="${esc(id)}" style="background-image:${stripBackground(bins?.counts ?? new Array(t.binCount).fill(0))}"
                     role="img" aria-label="Where ${esc(skillLabel(Number(id)))} activated"></div>`;
-              return `<li><img src="${skillIconUrl(id)}" alt=""><span>${esc(skillLabel(Number(id)))}${s.isUnique ? ` <small>Lv ${esc(s.level)}</small>` : ''}</span><strong>${pct(rate)}</strong>${strip}</li>`;
+              return `<li${isEvolvedId(id) ? ' class="uc-result-skill-evolved"' : ''}><img src="${skillIconUrl(id)}" alt=""><span>${esc(skillLabel(Number(id)))}${s.isUnique ? ` <small>Lv ${esc(s.level)}</small>` : ''}${isEvolvedId(id) ? ' <small class="uc-skill-evolved-tag">Evolved</small>' : ''}</span><strong>${pct(rate)}</strong>${strip}</li>`;
             }).join('')}</ul><small>Activation rate = races where the skill activated at least once.${t.binCount
               ? ` The strip shows where on the course it activated (${t.binSize} m bins, brighter = more often); hover it for details.` : ''}</small>
           </details></section>`).join('')}</div></details></article>`;

@@ -1,7 +1,7 @@
 // Captured client races use different stat and aptitude fields from GlobalSim teams.
 // Mirrors UmaSim's convert_race.py: import the player's team in member order.
-import { inheritedSkill } from './globalsim/index.js';
 import { loadTeam } from './compare.js';
+import { cleanRunner, isOwnUniqueId, skillsNotice } from './skill-ids.js';
 
 const DISTANCES = {
   Short: 'proper_distance_short', Mile: 'proper_distance_mile',
@@ -38,15 +38,26 @@ function runnerFromReplay(horse, distance, surface) {
     distanceAptitude: aptitude(data, distance), surfaceAptitude: aptitude(data, surface),
     strategyAptitude: aptitude(data, style[1]), charaId: data.chara_id,
     skills: data.skill_array.map(({ skill_id, level }) => {
-      let isUnique = false;
-      try { inheritedSkill(skill_id); isUnique = true; } catch { /* not an own unique */ }
+      // The own unique, by its id pattern (skill-ids.js): evolved skills never are, and the old
+      // 5-digit uniques have no inherited version, so that is no test.
+      const isUnique = isOwnUniqueId(skill_id);
       return { skillId: String(skill_id), level, isUnique };
     }),
   };
 }
 
-/** Accept a three-runner array, a saved team object, or a captured race replay. */
-export function teamFromFile(json, fileStem) {
+/**
+ * Accept a three-runner array, a saved team object, or a captured race replay. Skill ids that
+ * aren't real skills (skill-ids.js) are removed first; the notice saying so is pushed onto
+ * `notices`.
+ */
+export function teamFromFile(json, fileStem, notices = []) {
+  const clean = (members) => {
+    const cleaned = members.map((member) => cleanRunner(member));
+    const notice = skillsNotice(cleaned, fileStem);
+    if (notice) notices.push(notice);
+    return cleaned.map((c) => c.runner);
+  };
   if (json && !Array.isArray(json) && 'raceHorse' in json) {
     if (!Array.isArray(json.raceHorse)) throw new Error('Replay raceHorse must be an array');
     const distance = DISTANCES[json.courseDistanceType];
@@ -61,8 +72,10 @@ export function teamFromFile(json, fileStem) {
     if (!horses.length) throw new Error(`No player team ${teamId} in this replay`);
     return loadTeam({
       id: `${fileStem}-team${teamId}`,
-      members: horses.map((horse) => runnerFromReplay(horse, distance, surface)),
+      members: clean(horses.map((horse) => runnerFromReplay(horse, distance, surface))),
     }, fileStem);
   }
+  if (Array.isArray(json)) return loadTeam(clean(json), fileStem);
+  if (Array.isArray(json?.members)) return loadTeam({ ...json, members: clean(json.members) }, fileStem);
   return loadTeam(json, fileStem);
 }

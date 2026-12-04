@@ -8,7 +8,8 @@
 // link doesn't say which, so snapshots are tried newest first (a preferred cm first).
 //
 // Members are converted exactly like UmaSim's scrape_umalogs.py, which built the opponent pools.
-import { inheritedSkill, isSkill, isUma, skillIsInherited } from './globalsim/index.js';
+import { isSkill, isUma } from './globalsim/index.js';
+import { cleanRunner, isFakeInheritedSkill, isOwnUniqueId } from './skill-ids.js';
 
 export const HAKURAKU_API = 'https://hakuraku.moe/api/simdata';
 
@@ -56,20 +57,12 @@ export function parseHakurakuLink(input) {
   throw new Error('That doesn\'t look like a hakuraku team link (it needs a team=… part).');
 }
 
-/** A runner's own unique: a non-inherited skill that has an inherited version. */
-function isOwnUnique(skill) {
-  if (skillIsInherited(skill)) return false;
-  try {
-    inheritedSkill(skill);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Convert a hakuraku team member into runner JSON (plus `outfitId`, the costume). Skills the
- * catalog doesn't know are left out and listed in `skipped`.
+ * catalog doesn't know are left out and listed in `skipped`; ids that aren't real skills at all
+ * (fake inherited versions, skill-ids.js) are left out and listed in `removed`; a skill replaced by
+ * the runner's own evolved skill is dropped and listed in `replaced` ([evolved, base] pairs), and
+ * skills the Global skill table lacks in `unavailable` (skill-ids.js cleanRunner).
  */
 export function memberToRunner(member) {
   const strategy = STRATEGIES[member.racingStyle];
@@ -79,16 +72,24 @@ export function memberToRunner(member) {
   const [distanceAptitude, surfaceAptitude, strategyAptitude] = member.aptitudes;
   const skills = [];
   const skipped = [];
+  const removed = [];
   for (const [id, level] of member.skills) {
+    if (isFakeInheritedSkill(id)) { removed.push(String(id)); continue; }
     if (!isSkill(id)) { skipped.push(id); continue; }
-    skills.push({ skillId: String(id), level, isUnique: isOwnUnique(id) });
+    // The own unique by its id pattern (skill-ids.js), not by having an inherited version: the old
+    // 5-digit uniques have none, and older catalogs list fake ones for evolved skills.
+    skills.push({ skillId: String(id), level, isUnique: isOwnUniqueId(id) });
   }
   const runner = {
     speed, stamina, power, guts, wisdom, strategy, distanceAptitude, surfaceAptitude, strategyAptitude,
     charaId: member.chara, skills,
   };
   if (member.card) runner.outfitId = member.card;
-  return { runner, skipped };
+  const cleaned = cleanRunner(runner);
+  return {
+    runner: cleaned.runner, skipped, removed: [...removed, ...cleaned.removed], replaced: cleaned.replaced,
+    unavailable: cleaned.unavailable, otherOutfit: cleaned.otherOutfit,
+  };
 }
 
 async function getJson(url, fetchImpl) {
@@ -103,7 +104,9 @@ async function getJson(url, fetchImpl) {
 
 /**
  * Fetch a team from a hakuraku link. Returns { teamId, snapshot: { snapshotId, cmId, label },
- * owner, members: [runner JSON x3], skipped: [skill ids per member] }.
+ * owner, members: [runner JSON x3], skipped: [skill ids per member], removed: [fake skill ids per member],
+ * replaced: [[evolved, base] pairs per member], changes: [skill-ids.js cleanRunner-style { removed, replaced,
+ * unavailable } per member, for skillsNotice] }.
  * `preferCm` (e.g. 'cm22') is tried first when the link doesn't name a snapshot.
  */
 export async function importHakurakuTeam(input, { preferCm = null, fetch: fetchImpl = globalThis.fetch } = {}) {
@@ -129,6 +132,9 @@ export async function importHakurakuTeam(input, { preferCm = null, fetch: fetchI
       owner: team.owner?.names?.[0] ?? null,
       members: converted.map((c) => c.runner),
       skipped: converted.map((c) => c.skipped),
+      removed: converted.map((c) => c.removed),
+      replaced: converted.map((c) => c.replaced),
+      changes: converted.map(({ removed, replaced, unavailable, otherOutfit }) => ({ removed, replaced, unavailable, otherOutfit })),
     };
   }
   throw new Error('hakuraku has no team with that id in any snapshot it currently serves.');

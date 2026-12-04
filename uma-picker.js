@@ -5,6 +5,7 @@ import { Strategy, UmaBuilder } from './globalsim/index.js';
 import { strategyName } from './compare.js';
 import { ICONS, escapeHtml, memberInfo, outfitOf, umaChipBody, umaDisplayName } from './team-picker.js';
 import { umaPreviewHtml } from './uma-editor.js';
+import { cleanRunner, skillsNotice } from './skill-ids.js';
 
 // Aptitude grades, worst to best; a filter keeps umas at or above the chosen grade.
 const GRADES = ['G', 'F', 'E', 'D', 'C', 'B', 'A', 'S'];
@@ -12,11 +13,16 @@ const gradeRank = (grade) => GRADES.indexOf(String(grade));
 
 /**
  * The umas in an uploaded file: one runner object, an array of runners, or a team file
- * ({ members: [...] }). Every runner is validated.
+ * ({ members: [...] }). Skill ids that aren't real skills (skill-ids.js) are removed first, and
+ * the notice saying so is pushed onto `notices`. Every runner is validated.
  */
-export function umasFromFile(json) {
-  const runners = Array.isArray(json) ? json : Array.isArray(json?.members) ? json.members : [json];
-  if (!runners.length) throw new Error('no umas in this file');
+export function umasFromFile(json, notices = [], whose = '') {
+  const listed = Array.isArray(json) ? json : Array.isArray(json?.members) ? json.members : [json];
+  if (!listed.length) throw new Error('no umas in this file');
+  const cleaned = listed.map((runner) => cleanRunner(runner));
+  const notice = skillsNotice(cleaned, whose);
+  if (notice) notices.push(notice);
+  const runners = cleaned.map((c) => c.runner);
   runners.forEach((runner, i) => {
     if (!runner || typeof runner !== 'object' || Array.isArray(runner)) throw new Error(`entry ${i + 1} is not an uma`);
     try {
@@ -227,7 +233,9 @@ export function createUmaPicker({ roster, onSelect, onNew, onEdit, direct = fals
     const problems = [];
     for (const file of fileInput.files) {
       try {
-        for (const runner of umasFromFile(JSON.parse(await file.text()))) await roster.addUma(runner);
+        const notices = [];
+        for (const runner of umasFromFile(JSON.parse(await file.text()), notices, file.name)) await roster.addUma(runner);
+        problems.push(...notices);
       } catch (error) {
         problems.push(`${file.name}: ${error.message}`);
       }

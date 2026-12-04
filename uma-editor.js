@@ -11,6 +11,9 @@ import {
   ICONS, escapeHtml, outfitForUnique, outfitIconUrl, outfitOf, outfitsOf, portraitUrl, umaIconUrl, uniqueForOutfit,
 } from './team-picker.js';
 import { canonicalJson } from './roster.js';
+import {
+  cleanRunner, evolutionConflicts, evolvedBelongsTo, isEvolvedId, isFakeInheritedSkill, isOwnUniqueId, isRaceable, skillsNotice,
+} from './skill-ids.js';
 
 const GRADES = ['S', 'A', 'B', 'C', 'D', 'E', 'F', 'G'];
 // [runner JSON field, label, icon in assets/stats/]
@@ -75,8 +78,8 @@ export function umaPreviewHtml(data, nickname = null) {
   const skill = (entry) => {
     const id = String(entry.skillId);
     const label = escapeHtml(skillLabel(Number(id)));
-    return `<li class="uc-ed-skill${entry.isUnique ? ' uc-ed-skill-unique' : ''}">
-        <span class="uc-ed-skill-main"><img src="${skillIconUrl(id)}" alt=""><span>${label}</span></span>
+    return `<li class="uc-ed-skill${entry.isUnique ? ' uc-ed-skill-unique' : ''}${evolvedClass(id)}">
+        <span class="uc-ed-skill-main"><img src="${skillIconUrl(id)}" alt=""><span>${label}</span>${evolvedBadge(id)}</span>
         ${entry.isUnique ? `<span class="uc-ed-skill-level">Lv ${Number(entry.level) || 1}</span>` : ''}
       </li>`;
   };
@@ -108,13 +111,16 @@ export function umaPreviewHtml(data, nickname = null) {
 
 // ---- which skills belong to whom ----
 // Character uniques are 1 O CCC 1 (O = outfit, CCC = last 3 digits of the charaId), or the
-// older 1 CCC 1. 9-digit ids starting with the charaId are that character's evolved skills.
-const isUniqueId = (id) => (id.length === 6 && id[0] === '1' && id[5] === '1') || (id.length === 5 && id[0] === '1' && id[4] === '1');
+// older 1 CCC 1. Evolved skills (1 + 8 digits, see skill-ids.js) belong to one outfit.
+const isUniqueId = isOwnUniqueId; // the shared rule (skill-ids.js)
 const isOwnUnique = (charaId, id) => {
   const c = String(charaId).slice(1);
   return (id.length === 6 && isUniqueId(id) && id.slice(2, 5) === c) || (id.length === 5 && isUniqueId(id) && id.slice(1, 4) === c);
 };
-const isEvolved = (id) => id.length === 9 && id[0] === '1';
+
+/** Evolved skills (rarity 6) get their own row style and a small label, like the unique's. */
+const evolvedClass = (id) => (isEvolvedId(id) ? ' uc-ed-skill-evolved' : '');
+const evolvedBadge = (id) => (isEvolvedId(id) ? '<span class="uc-skill-evolved-tag" title="Evolved skill: replaces the skill it evolves from">Evolved</span>' : '');
 
 const ALL_SKILLS = Object.values(Skill).map((id) => ({ id: String(id), label: skillLabel(id) }))
   .sort((a, b) => a.label.localeCompare(b.label));
@@ -132,18 +138,26 @@ const ALL_OUTFITS = Object.values(Uma).flatMap((chara) => {
 }).sort((a, b) => (a.name ?? a.label).localeCompare(b.name ?? b.label) || a.label.localeCompare(b.label));
 const STRATEGY_ORDER = ['Nige', 'Senkou', 'Sasi', 'Oikomi']; // outfit aptitude order (Runaway uses Front)
 
-/** Skills the picker offers for this uma: not uniques, and only this character's evolved skills. */
-const pickableSkill = (charaId, id) => !isUniqueId(id) && (!isEvolved(id) || id.startsWith(String(charaId)));
+/**
+ * Skills the picker offers for this uma (runner JSON: charaId, outfitId): only raceable ones (in the
+ * Global skill table, skill-ids.js isRaceable), not uniques, never the fake "inherited" ids, and
+ * only its own outfit's evolved skills.
+ */
+const pickableSkill = (uma, id) => isRaceable(id) && !isUniqueId(id) && !isFakeInheritedSkill(id)
+  && (!isEvolvedId(id) || evolvedBelongsTo(id, uma));
+/** Uniques the unique picker offers: the character's own, if they can be raced. */
+const pickableUnique = (charaId, id) => isRaceable(id) && isOwnUnique(charaId, id);
+export { pickableSkill, pickableUnique }; // for tests
 
 /** Default unique for a character: its original outfit's (1 0 CCC 1), else the first one. */
 function defaultUnique(charaId) {
-  const own = ALL_SKILLS.filter((s) => isOwnUnique(charaId, s.id)).map((s) => s.id);
+  const own = ALL_SKILLS.filter((s) => pickableUnique(charaId, s.id)).map((s) => s.id);
   return own.find((id) => id[1] === '0') ?? own[0] ?? null;
 }
 
 /** A draft for the inline editor: a copy of `data` with only its unique skill kept. */
 const inlineDraft = (data) => {
-  const draft = structuredClone(data);
+  const draft = structuredClone(cleanRunner(data).runner);
   draft.skills = (Array.isArray(draft.skills) ? draft.skills : []).filter((s) => s.isUnique);
   return draft;
 };
@@ -214,8 +228,8 @@ export function createUmaEditor({ onConfirm, onClose, inline = null, onChange })
           </select></label>
         </li>`;
     }
-    return `<li class="uc-ed-skill" data-skill="${id}">
-        <span class="uc-ed-skill-main"><img src="${skillIconUrl(id)}" alt=""><span>${label}</span></span>
+    return `<li class="uc-ed-skill${evolvedClass(id)}" data-skill="${id}">
+        <span class="uc-ed-skill-main"><img src="${skillIconUrl(id)}" alt=""><span>${label}</span>${evolvedBadge(id)}</span>
         <button type="button" class="uc-ed-skill-remove" data-action="remove-skill" title="Remove skill" aria-label="Remove ${label}">${ICONS.x}</button>
       </li>`;
   }
@@ -378,12 +392,18 @@ export function createUmaEditor({ onConfirm, onClose, inline = null, onChange })
   function renderPickerList() {
     const list = document.getElementById('umaEditorSkillList');
     const query = (document.getElementById('umaEditorSkillSearch')?.value ?? '').toLowerCase().trim();
+    const held = skillsOf().filter((s) => !s.isUnique).map((s) => String(s.skillId));
     const have = new Set(skillsOf().map((s) => String(s.skillId)));
-    const candidates = ALL_SKILLS.filter((s) => (picker === 'unique' ? isOwnUnique(draft.charaId, s.id) : pickableSkill(draft.charaId, s.id))
+    const candidates = ALL_SKILLS.filter((s) => (picker === 'unique' ? pickableUnique(draft.charaId, s.id) : pickableSkill(draft, s.id))
       && !have.has(s.id) && (!query || s.label.toLowerCase().includes(query)));
+    // Picking a skill that conflicts with a held one (evolved <-> the skill it evolves from) replaces it.
+    const replaces = (id) => {
+      const other = picker === 'skill' ? evolutionConflicts(id, held) : [];
+      return other.length ? ` title="Replaces ${escapeHtml(other.map((o) => skillLabel(Number(o))).join(', '))}"` : '';
+    };
     list.innerHTML = candidates.length
-      ? candidates.slice(0, 300).map((s) => `<li><button type="button" data-action="add-skill" data-skill="${s.id}">
-          <img src="${skillIconUrl(s.id)}" alt="" loading="lazy"><span>${escapeHtml(s.label)}</span></button></li>`).join('')
+      ? candidates.slice(0, 300).map((s) => `<li${isEvolvedId(s.id) ? ' class="uc-ed-picker-evolved"' : ''}><button type="button" data-action="add-skill" data-skill="${s.id}"${replaces(s.id)}>
+          <img src="${skillIconUrl(s.id)}" alt="" loading="lazy"><span>${escapeHtml(s.label)}</span>${evolvedBadge(s.id)}</button></li>`).join('')
         + (candidates.length > 300 ? `<li class="uc-ed-picker-more">${candidates.length - 300} more — type to narrow down</li>` : '')
       : '<li class="uc-ed-picker-more">No matching skills</li>';
   }
@@ -419,14 +439,17 @@ export function createUmaEditor({ onConfirm, onClose, inline = null, onChange })
     if (outfitId) draft.outfitId = outfitId;
     else delete draft.outfitId;
 
-    const ownUnique = outfitId && SKILL_IDS.has(uniqueForOutfit(outfitId)) ? uniqueForOutfit(outfitId) : null;
+    const ownUnique = outfitId && SKILL_IDS.has(uniqueForOutfit(outfitId)) && isRaceable(uniqueForOutfit(outfitId))
+      ? uniqueForOutfit(outfitId) : null;
     const next = ownUnique ?? (newCharacter ? defaultUnique(charaId) : null);
     const unique = uniqueEntry();
     if (unique && next) unique.skillId = next;
     else if (!unique && next) skillsOf().unshift({ skillId: next, level: 1, isUnique: true });
 
+    // Evolved skills belong to one outfit: a new character or costume drops the old one's.
+    draft.skills = skillsOf().filter((s) => s.isUnique || !isEvolvedId(s.skillId) || pickableSkill(draft, String(s.skillId)));
     if (newCharacter) {
-      draft.skills = skillsOf().filter((s) => s.isUnique || pickableSkill(charaId, String(s.skillId)));
+      draft.skills = skillsOf().filter((s) => s.isUnique || pickableSkill(draft, String(s.skillId)));
       const outfit = outfitsOf(charaId).find((o) => o.id === outfitId) ?? outfitsOf(charaId)[0];
       if (outfit) {
         draft.strategy = outfit.strategy;
@@ -484,7 +507,13 @@ export function createUmaEditor({ onConfirm, onClose, inline = null, onChange })
           // a costume's unique belongs to that costume: switch the costume to match
           const outfit = outfitForUnique(id);
           if (outfitsOf(draft.charaId).some((o) => o.id === outfit)) draft.outfitId = outfit;
+          // ...and so do evolved skills: drop the ones of the costume it no longer has
+          draft.skills = skillsOf().filter((s) => s.isUnique || !isEvolvedId(s.skillId) || pickableSkill(draft, String(s.skillId)));
         } else {
+          // An evolved skill replaces the skill it evolves from (and the other way round).
+          const held = skillsOf().filter((s) => !s.isUnique).map((s) => String(s.skillId));
+          const drop = new Set(evolutionConflicts(id, held));
+          draft.skills = skillsOf().filter((s) => s.isUnique || !drop.has(String(s.skillId)));
           skillsOf().push({ skillId: id, level: 1, isUnique: false });
         }
         picker = null;
@@ -620,12 +649,15 @@ export function createUmaEditor({ onConfirm, onClose, inline = null, onChange })
       const json = JSON.parse(await file.text());
       // A run may have started (and disabled the editor) while the file was being read.
       if (inline && dialog.closest('fieldset')?.disabled) throw new Error('the optimizer is running; import again when it stops');
-      const runner = Array.isArray(json) ? json[0] : Array.isArray(json?.members) ? json.members[0] : json;
-      if (!runner || typeof runner !== 'object') throw new Error('no uma in this file');
+      const first = Array.isArray(json) ? json[0] : Array.isArray(json?.members) ? json.members[0] : json;
+      if (!first || typeof first !== 'object') throw new Error('no uma in this file');
+      const cleaned = cleanRunner(first);
+      const { runner } = cleaned; // fake skill ids would fail validation
       UmaBuilder.fromJson(structuredClone(runner));
       draft = inlineDraft(runner);
       picker = null;
       render();
+      showError(skillsNotice(cleaned, file.name)); // after render(), which clears the box
     } catch (error) {
       showError(`Import failed: ${error.message}`);
     }
@@ -688,7 +720,7 @@ export function createUmaEditor({ onConfirm, onClose, inline = null, onChange })
       course = raceCourse;
       isNew = Boolean(openTarget?.isNew);
       target = openTarget;
-      draft = structuredClone(data);
+      draft = structuredClone(cleanRunner(data).runner);
       nickname = currentNickname ?? '';
       picker = null;
       charOpen = false;

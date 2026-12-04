@@ -6,6 +6,7 @@ import { loadTeam, strategyName } from './compare.js';
 import { teamFromFile } from './team-import.js';
 import { hakurakuTeamName, importHakurakuTeam } from './hakuraku-import.js';
 import { OUTFITS } from './outfits.js';
+import { outfitForUniqueId, skillsNotice } from './skill-ids.js';
 
 // GitHub Octicons (MIT), 16px.
 const svg = (path, cls = '') => `<svg${cls ? ` class="${cls}"` : ''} viewBox="0 0 16 16" aria-hidden="true"><path d="${path}"/></svg>`;
@@ -64,12 +65,7 @@ export function uniqueForOutfit(outfitId) {
 }
 
 /** The outfit a unique skill belongs to (6-digit 3★+ uniques, or the older 5-digit ones). */
-export function outfitForUnique(skillId) {
-  const s = String(skillId ?? '');
-  if (s.length === 6 && s[0] === '1' && s[5] === '1') return 100000 + Number(s.slice(2, 5)) * 100 + Number(s[1]) + 1;
-  if (s.length === 5 && s[0] === '1' && s[4] === '1') return Math.floor(Number(s) / 10) * 100 + (Number(s) % 10);
-  return null;
-}
+export const outfitForUnique = (skillId) => outfitForUniqueId(skillId); // shared rule, skill-ids.js
 
 /**
  * An uma's costume: its `outfitId` field if it has one, else worked out from its unique skill,
@@ -321,8 +317,10 @@ export function createTeamPicker({ roster, onSelect, preferCm = null }) {
     for (const file of fileInput.files) {
       const name = file.name.replace(/\.json$/i, '');
       try {
-        const team = teamFromFile(JSON.parse(await file.text()), name); // validates every member
+        const notices = []; // fake skill ids removed (skill-ids.js)
+        const team = teamFromFile(JSON.parse(await file.text()), name, notices); // validates every member
         await roster.importTeam(team, { name });
+        problems.push(...notices);
       } catch (error) {
         problems.push(`${file.name}: ${error.message}`);
       }
@@ -358,7 +356,11 @@ export function createTeamPicker({ roster, onSelect, preferCm = null }) {
       const id = await roster.importTeam(team, { name });
       closeHakuraku();
       const skipped = imported.skipped.flat();
-      if (skipped.length) showError(`Imported "${name}", but left out skills GlobalSim doesn't know: ${skipped.join(', ')}`);
+      const notices = [
+        skipped.length ? `Imported "${name}", but left out skills GlobalSim doesn't know: ${skipped.join(', ')}` : null,
+        skillsNotice(imported.changes ?? [], `"${name}"`),
+      ].filter(Boolean);
+      if (notices.length) showError(notices.join('\n'));
       // Bring the imported team into view and flash it.
       search.value = '';
       render();

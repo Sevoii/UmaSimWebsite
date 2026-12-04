@@ -242,7 +242,8 @@ $('goldChips').addEventListener('click', (event) => {
 });
 
 // ---- inherited uniques ----
-const BLACKLISTABLE = Object.keys(SKILL_DATA).map(Number).filter(isSkill);
+// Only buyable skills: evolved skills (no `need`) are never bought, so blacklisting them means nothing.
+const BLACKLISTABLE = Object.keys(SKILL_DATA).filter((key) => SKILL_DATA[key].need !== undefined).map(Number).filter(isSkill);
 function renderBlacklist() {
   $('blacklistChips').innerHTML = blacklist.map((id) => `<span class="uc-opt-chip"><img src="${skillIconUrl(id)}" alt="">`
     + `${escapeHtml(skillLabel(id))}<button type="button" data-remove="${id}" aria-label="Remove ${escapeHtml(skillLabel(id))}">&times;</button></span>`).join('');

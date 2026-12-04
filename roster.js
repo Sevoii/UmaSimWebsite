@@ -22,6 +22,7 @@
 //
 // crypto.subtle needs a secure context: https:// (GitHub Pages) or http://localhost.
 
+import { cleanRunner } from './skill-ids.js';
 import { validateTeamMembers } from './team-rules.js';
 
 export const STORAGE_KEY = 'umacompare:roster';
@@ -61,6 +62,7 @@ export class Roster {
   #key;
   #state;
   #listeners = new Set();
+  #corruptSaved = null;
 
   /**
    * Open the roster saved under `key` (empty if there is none).
@@ -120,23 +122,40 @@ export class Roster {
    * that used the old id now use the new one.
    */
   async updateUma(id, data, { name } = {}) {
+    return (await this.#replaceUma(id, data, { name })).id;
+  }
+
+  /**
+   * updateUma, also reporting what merged: `mergedUma` when an identical uma (same runner and
+   * nickname) was already saved, and `mergedTeams` [{ kept, dropped }] (team names) for saved teams
+   * whose members became identical. Ids are content hashes, so such merges can't be avoided; the
+   * team already saved under the resulting id keeps its entry, and its name if it has one.
+   */
+  async #replaceUma(id, data, { name } = {}) {
     checkUmaData(data);
-    const current = this.#require('umas', id);
-    const nextName = (name === undefined ? current.name : name) || null;
-    for (const team of this.teamsUsing(id)) {
-      validateTeamMembers(team.members.map((m) => m === id ? data : this.#require('umas', m).data));
-    }
-    const newId = await umaIdOf(data, nextName);
-    if (newId === id) return id;
-    const remapped = await this.#remapTeams((members) => members.map((m) => (m === id ? newId : m)));
-    this.#commit((state) => {
-      const old = state.umas[id];
-      delete state.umas[id];
-      state.umas[newId] ??= { ...old, id: newId, name: nextName, data: structuredClone(data) };
-      state.umas[newId].favorite = Boolean(state.umas[newId].favorite || old.favorite);
-      state.teams = remapped;
+    // The remapped teams are worked out (with awaits) from the stored roster; if another tab saved
+    // in the meantime, start over from its version rather than write back a stale one.
+    return this.#againstFreshState(async () => {
+      const current = this.#require('umas', id);
+      const nextName = (name === undefined ? current.name : name) || null;
+      for (const team of this.teamsUsing(id)) {
+        validateTeamMembers(team.members.map((m) => m === id ? data : this.#require('umas', m).data));
+      }
+      const newId = await umaIdOf(data, nextName);
+      if (newId === id) return { result: { id, mergedUma: false, mergedTeams: [] } };
+      const mergedUma = Boolean(this.#state.umas[newId]);
+      const { teams: remapped, merged: mergedTeams } = await this.#remapTeams((members) => members.map((m) => (m === id ? newId : m)));
+      return {
+        result: { id: newId, mergedUma, mergedTeams },
+        mutate: (state) => {
+          const old = state.umas[id];
+          delete state.umas[id];
+          state.umas[newId] ??= { ...old, id: newId, name: nextName, data: structuredClone(data) };
+          state.umas[newId].favorite = Boolean(state.umas[newId].favorite || old.favorite);
+          state.teams = remapped;
+        },
+      };
     });
-    return newId;
   }
 
   /** Change an uma's nickname. The nickname is part of its id, so this returns the new id. */
@@ -263,6 +282,37 @@ export class Roster {
     return this.addTeam(ids, { name, favorite });
   }
 
+  /**
+   * Remove skill ids that aren't real skills or can't be raced (see skill-ids.js cleanRunner)
+   * from every saved uma, and clear the unique flag older imports put on evolved skills. A changed
+   * uma gets a new id and the teams using it follow (as with updateUma). Run once after loading.
+   * Returns [{ name, data, removed / unavailable / otherOutfit: [skill ids], replaced: [[evolved, base]], mergedUma,
+   * mergedTeams: [{ kept, dropped }] }] for the umas that lost skills (see cleanRunner, #replaceUma):
+   * a cleaned uma can become identical to one already saved, and then so can teams; ids are
+   * content hashes, so those merge, and the report says so.
+   */
+  async cleanSkills() {
+    const report = [];
+    for (const uma of this.umas()) {
+      const { runner, removed, replaced, unavailable, otherOutfit } = cleanRunner(uma.data);
+      if (runner === uma.data) continue;
+      let result;
+      try {
+        result = await this.#replaceUma(uma.id, runner);
+      } catch (error) {
+        console.error(error); // leave this uma as it was; the others are still cleaned
+        continue;
+      }
+      if (removed.length || replaced.length || unavailable.length || otherOutfit.length || result.mergedUma || result.mergedTeams.length) {
+        report.push({
+          name: uma.name, data: runner, removed, replaced, unavailable, otherOutfit,
+          mergedUma: result.mergedUma, mergedTeams: result.mergedTeams,
+        });
+      }
+    }
+    return report;
+  }
+
   // ---- whole roster -----------------------------------------------------------------------
 
   /** The whole roster as a JSON string (for a backup file). */
@@ -273,35 +323,64 @@ export class Roster {
   /**
    * Load a backup from export(). With `replace` the current roster is discarded; otherwise
    * the backup is merged in (existing names win; a favorite in either one stays a favorite). Ids are recomputed from the data, so a
-   * hand-edited backup can't smuggle in wrong ids.
+   * hand-edited backup can't smuggle in wrong ids. Skill ids that aren't real skills are removed
+   * (skill-ids.js cleanRunner). Returns what cleaning changed, one list per backup uma it changed
+   * ({ removed, replaced, unavailable, otherOutfit }, as cleanRunner), and what merged because of it:
+   * mergedUmas (names) and mergedTeams [{ kept, dropped }] (team names), merged as in cleanSkills.
    */
   async import(json, { replace = false } = {}) {
     const backup = typeof json === 'string' ? JSON.parse(json) : json;
     if (!backup || typeof backup !== 'object' || !backup.umas || !backup.teams) {
       throw new Error('not a roster backup');
     }
-    const next = replace ? emptyState() : structuredClone(this.#state);
-    const idMap = new Map();
-    for (const [oldId, uma] of Object.entries(backup.umas)) {
-      checkUmaData(uma.data);
-      const id = await umaIdOf(uma.data, uma.name || null);
-      idMap.set(oldId, id);
-      const existing = next.umas[id];
-      if (existing) existing.favorite = Boolean(existing.favorite || uma.favorite);
-      else next.umas[id] = { id, name: uma.name ?? null, favorite: Boolean(uma.favorite), data: uma.data, addedAt: uma.addedAt ?? Date.now() };
-    }
-    for (const team of Object.values(backup.teams)) {
-      const members = team.members?.map((m) => idMap.get(m));
-      if (!members || members.length !== TEAM_SIZE || members.some((m) => !m)) {
-        throw new Error(`team ${label(team)} references umas missing from the backup`);
+    return this.#againstFreshState(async () => {
+      const next = replace ? emptyState() : structuredClone(this.#state);
+      const idMap = new Map();
+      const report = { removed: [], replaced: [], unavailable: [], otherOutfit: [], mergedUmas: [], mergedTeams: [] };
+      const cleanedIds = new Set(); // new ids of backup umas that cleaning changed
+      const fromBackup = new Set();
+      for (const [oldId, original] of Object.entries(backup.umas)) {
+        checkUmaData(original.data);
+        const cleaned = cleanRunner(original.data);
+        for (const key of ['removed', 'replaced', 'unavailable', 'otherOutfit']) if (cleaned[key].length) report[key].push(cleaned[key]);
+        const uma = { ...original, data: cleaned.runner };
+        const id = await umaIdOf(uma.data, uma.name || null);
+        idMap.set(oldId, id);
+        if (cleaned.runner !== original.data) cleanedIds.add(id);
+        const existing = next.umas[id];
+        if (existing) {
+          existing.favorite = Boolean(existing.favorite || uma.favorite);
+          // Only cleaning makes two different umas identical; a plain re-import is no merge.
+          if (cleaned.runner !== original.data) report.mergedUmas.push(uma.name ?? null);
+        } else {
+          next.umas[id] = { id, name: uma.name ?? null, favorite: Boolean(uma.favorite), data: uma.data, addedAt: uma.addedAt ?? Date.now() };
+        }
+        fromBackup.add(id);
       }
-      const id = await hashOf(members);
-      const existing = next.teams[id];
-      validateTeamMembers(members.map((m) => next.umas[m].data));
-      if (existing) existing.favorite = Boolean(existing.favorite || team.favorite);
-      else next.teams[id] = { id, name: team.name ?? null, favorite: Boolean(team.favorite), members, addedAt: team.addedAt ?? Date.now() };
-    }
-    this.#commit((state) => Object.assign(state, next));
+      const teamsFromBackup = new Set();
+      for (const team of Object.values(backup.teams)) {
+        const members = team.members?.map((m) => idMap.get(m));
+        if (!members || members.length !== TEAM_SIZE || members.some((m) => !m)) {
+          throw new Error(`team ${label(team)} references umas missing from the backup`);
+        }
+        const id = await hashOf(members);
+        const existing = next.teams[id];
+        validateTeamMembers(members.map((m) => next.umas[m].data));
+        if (existing) {
+          // The same rules as cleanSkills: the team already there keeps its entry, and takes the
+          // other's name only if it has none; a favorite stays a favorite.
+          existing.favorite = Boolean(existing.favorite || team.favorite);
+          existing.name ??= team.name ?? null;
+          if (members.some((m) => cleanedIds.has(m)) || teamsFromBackup.has(id)) {
+            report.mergedTeams.push({ kept: label(existing), dropped: label({ ...team, id: team.id ?? id }) });
+          }
+        } else {
+          next.teams[id] = { id, name: team.name ?? null, favorite: Boolean(team.favorite), members, addedAt: team.addedAt ?? Date.now() };
+        }
+        teamsFromBackup.add(id);
+      }
+      return { result: report, mutate: (state) => Object.assign(state, next) };
+    });
   }
 
   /** Delete everything. */
@@ -331,8 +410,12 @@ export class Roster {
       if (state?.version !== VERSION || !state.umas || !state.teams) throw new Error('bad shape');
       return state;
     } catch {
-      // Keep the unreadable data aside instead of silently overwriting it on the next save.
-      try { this.#storage.setItem(`${this.#key}:corrupt:${Date.now()}`, raw); } catch { /* ignore */ }
+      // Keep the unreadable data aside instead of silently overwriting it on the next save (once:
+      // commits re-read the storage, and would otherwise copy it again each time).
+      if (raw !== this.#corruptSaved) {
+        try { this.#storage.setItem(`${this.#key}:corrupt:${Date.now()}`, raw); } catch { /* ignore */ }
+        this.#corruptSaved = raw;
+      }
       return emptyState();
     }
   }
@@ -358,11 +441,37 @@ export class Roster {
 
   /** Apply `mutate` to a copy, save it, and only then make it current (a failed save changes nothing). */
   #commit(mutate) {
+    // Start from what is stored now, not this instance's copy: another tab may have saved since.
+    if (this.#storage) this.#state = this.#read();
     const next = structuredClone(this.#state);
     mutate(next);
     this.#storage?.setItem(this.#key, JSON.stringify(next)); // throws QuotaExceededError if full
     this.#state = next;
     this.#emit();
+  }
+
+  /** The stored roster text, or null (none, or storage unavailable). */
+  #storedText() {
+    try { return this.#storage?.getItem(this.#key) ?? null; } catch { return null; }
+  }
+
+  /**
+   * Run `work` (async; returns { result, mutate? }) against the stored roster, then commit
+   * `mutate`. If the stored roster changed while `work` was awaiting (another tab saved), it runs
+   * again on the new version, so a change worked out from an old copy is never written back.
+   */
+  async #againstFreshState(work, attempts = 5) {
+    for (let attempt = 1; ; attempt++) {
+      const before = this.#storedText();
+      if (this.#storage) this.#state = this.#read();
+      const { result, mutate } = await work();
+      if (this.#storage && this.#storedText() !== before) {
+        if (attempt < attempts) continue;
+        throw new Error('The saved umas kept changing in another tab; try again');
+      }
+      if (mutate) this.#commit(mutate);
+      return result;
+    }
   }
 
   #emit() {
@@ -393,15 +502,29 @@ export class Roster {
   }
 
   /** Rebuild every team with `mapMembers` applied, rehashing ids (teams that collapse into one merge). */
+  /**
+   * Returns { teams, merged: [{ kept, dropped }] }. When two teams collapse into one, the team
+   * already saved under that id (else the older one) keeps its entry; it takes the other's name
+   * only if it has none, and stays a favorite if either was.
+   */
   async #remapTeams(mapMembers) {
-    const teams = {};
+    const remapped = [];
     for (const team of this.teams()) {
       const members = mapMembers(team.members);
-      const id = await hashOf(members);
-      if (teams[id]) teams[id].favorite = Boolean(teams[id].favorite || team.favorite);
-      else teams[id] = { ...team, id, members };
+      remapped.push({ team, id: await hashOf(members), members });
     }
-    return teams;
+    // Teams whose id doesn't change go first, so they are the ones kept.
+    remapped.sort((a, b) => Number(b.id === b.team.id) - Number(a.id === a.team.id));
+    const teams = {};
+    const merged = [];
+    for (const { team, id, members } of remapped) {
+      const kept = teams[id];
+      if (!kept) { teams[id] = { ...team, id, members }; continue; }
+      kept.favorite = Boolean(kept.favorite || team.favorite);
+      kept.name ??= team.name;
+      merged.push({ kept: label(kept), dropped: label(team) });
+    }
+    return { teams, merged };
   }
 }
 

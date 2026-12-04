@@ -110,6 +110,7 @@
         </div>
     </section>
 
+    <div class="alert alert-warning uc-roster-notice" id="rosterNotice" role="status" hidden></div>
     <div class="uc-results" id="output" aria-live="polite">Loading...</div>
 </main>
 
@@ -191,12 +192,13 @@
 
 <script type="module">
     import {Course} from './globalsim/index.js';
-    import {TEAM_SIZE, Tally, drawTrials, loadTeam, report, teamLabel} from './compare.js';
+    import {TEAM_SIZE, Tally, drawTrials, excludeTested, loadTeam, report, teamLabel} from './compare.js';
     import {createRaceControls} from './race-controls.js';
-    import {Roster, canonicalJson, hashOf, umaIdOf} from './roster.js';
+    import {Roster, hashOf, umaIdOf} from './roster.js';
     import {validateTeamMembers} from './team-rules.js';
     import {renderResults} from './results.js';
-    import {ICONS, createTeamPicker, memberChipsHtml, teamDisplayName} from './team-picker.js';
+    import {ICONS, createTeamPicker, memberChipsHtml, teamDisplayName, umaDisplayName} from './team-picker.js';
+    import {skillsNotice} from './skill-ids.js';
     import {randomTeamName} from './team-names.js';
     import {createUmaPicker} from './uma-picker.js';
     import {createUmaEditor, newUmaDraft} from './uma-editor.js';
@@ -267,6 +269,19 @@
     // the umas it holds right now would have as a saved team (null until all 3 are chosen). When
     // the two differ, the box has unsaved changes: it keeps its saved team's name and save lights up.
     const roster = Roster.load();
+    // Saved umas from older versions can hold skill ids that aren't real skills (skill-ids.js); the
+    // engine rejects them, so they are removed once here and the user is told which.
+    for (const {name, data, mergedUma, mergedTeams, ...changes} of await roster.cleanSkills()) {
+        const who = `saved uma "${name || umaDisplayName(data)}"`;
+        const notice = [
+            skillsNotice(changes, who),
+            mergedUma ? `The cleaned ${who} was identical to another saved uma; they are now one.` : null,
+            ...mergedTeams.map(({kept, dropped}) =>
+                `Saved teams "${dropped}" and "${kept}" became identical once cleaned and were merged into "${kept}".`),
+        ].filter(Boolean).join('\n');
+        $('rosterNotice').textContent += `${$('rosterNotice').textContent ? '\n' : ''}${notice}`;
+        $('rosterNotice').hidden = false;
+    }
     const boxes = []; // the team box elements, in the same order as `teams`
 
     /** The saved roster team a box is based on, or null if it has none (or it was deleted). */
@@ -785,11 +800,8 @@
             const testedNames = slots.map((slot) => teams[slot].name ?? slotLabel(slot));
             const poolLabel = $('pool').selectedOptions[0]?.label ?? null;
             tested.forEach((team) => validateTeamMembers(team.members));
-            // Leave the tested teams out of the opponents, matched by id or by identical members.
-            const testedIds = new Set(tested.map((team) => team.id));
-            const testedMembers = new Set(tested.map((team) => canonicalJson(team.members)));
-            const pool = (await loadPool($('pool').value))
-                .filter((team) => !testedIds.has(team.id) && !testedMembers.has(canonicalJson(team.members)));
+            // Leave the tested teams out of the opponents, matched by id or by identical (cleaned) members.
+            const pool = excludeTested(await loadPool($('pool').value), tested);
             if (pool.length < 2) throw new Error('The team pool needs at least 2 opponent teams besides the tested teams');
 
             const trials = drawTrials(n, pool.length);

@@ -9,9 +9,19 @@ import {
   ChampionsMeeting, Course, PreparedRace, RaceBuilder, RacePreset, Strategy, UmaBuilder, championsMeetingLabel, nameOf,
   umaLabel,
 } from './globalsim/index.js';
+import { canonicalJson } from './roster.js';
+import { canonicalSkillId, cleanRunner } from './skill-ids.js';
+import { loadSkillTable } from './skill-table.js';
 import { validateTeamMembers } from './team-rules.js';
 
 export const MOOD = 2; // Champions Meeting runners are at Great mood
+// Fan count and career wins, for the skills that scale with them (valueUsage 12 fans: 210061/62,
+// 10 career wins: 210071/72; the engine assumes x0.8 without them). Typical of a finished
+// Champions Meeting runner; a runner that carries its own values keeps them.
+export const FANS = 160000;
+export const CAREER_WINS = 25;
+/** A runner's own fans / careerWins when it is a finite number >= 0 (0 stays 0), else the default. */
+const countOr = (value, fallback) => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback);
 const SKILL_LINE = /^ {4}.* {2}#(\d+)\s+Lv\d/; // a skill row in UmaBuilder's summary
 export const TEAM_SIZE = 3;
 export const FIELD_SIZE = 9;
@@ -80,6 +90,19 @@ export function loadTeam(data, fileStem) {
     }
   });
   return team;
+}
+
+/**
+ * The pool without the tested teams' own entries, matched by id or by identical members. Members
+ * are compared as cleanRunner leaves them (skill-ids.js) on both sides: a team imported from the
+ * pool was cleaned on the way in (e.g. evolved skills' unique flag cleared), while the pool file
+ * wasn't, and it must still be recognised as the same team. Otherwise the match is exact.
+ */
+export function excludeTested(pool, tested) {
+  const key = (members) => canonicalJson(members.map((m) => cleanRunner(m).runner));
+  const ids = new Set(tested.map((team) => team.id));
+  const members = new Set(tested.map((team) => key(team.members)));
+  return pool.filter((team) => !ids.has(team.id) && !members.has(key(team.members)));
 }
 
 /** Member k's display name: its saved nickname (team.memberNames[k]) or the character's name. */
@@ -167,19 +190,44 @@ function activatedSkills(metadata, horseCount) {
 }
 
 /**
+ * The engine request for one trial: the tested team (slots 0-2) and the opponents (slots 3-8) at
+ * Great mood, with FANS / CAREER_WINS unless a runner has its own, and the Global skill table
+ * (skill-table.js; loaded once per page / worker, and a failed load rejects here rather than
+ * falling back to the engine's bundled table). Returns { race (the RaceBuilder), request }.
+ */
+export async function trialRequest(raceConditions, tested, opponents, seed, gates) {
+  const table = await loadSkillTable();
+  const race = buildRace(raceConditions).seed(seed);
+  const used = new Set();
+  let slot = 0;
+  [tested, ...opponents].forEach((team, t) => {
+    for (const member of team.members) {
+      // Imports and the roster already strip fake and non-Global skills (skill-ids.js); this is the
+      // last line of defence, so one that slipped through (e.g. a pool file) can't fail the run.
+      const runner = cleanRunner(member).runner;
+      for (const skill of runner.skills ?? []) used.add(canonicalSkillId(skill && typeof skill === 'object' ? skill.skillId : skill));
+      race.runner(UmaBuilder.fromJson({
+        ...runner,
+        fans: countOr(runner.fans, FANS),
+        careerWins: countOr(runner.careerWins, CAREER_WINS),
+        teamId: t + 1, gateIndex: gates[slot],
+      }).mood(MOOD));
+      slot++;
+    }
+  });
+  // Only the entries these runners hold: the engine looks skills up by id and nothing else (same
+  // results as the whole table, checked race by race), while the builder clones and the engine
+  // parses whatever is sent, every race; the whole table roughly doubled the time per race.
+  race.skillData(skillTableFor(table, used));
+  return { race, request: { ...race.build(), retainAllFrames: true } };
+}
+
+/**
  * Race the tested team (slots 0-2) against the opponents (slots 3-8). Returns the tested
  * team's finish orders (0 = 1st), metres and seconds behind the winner, and activated skills.
  */
 export async function runTrial(raceConditions, tested, opponents, seed, gates) {
-  const race = buildRace(raceConditions).seed(seed);
-  let slot = 0;
-  [tested, ...opponents].forEach((team, t) => {
-    for (const member of team.members) {
-      race.runner(UmaBuilder.fromJson({ ...member, teamId: t + 1, gateIndex: gates[slot] }).mood(MOOD));
-      slot++;
-    }
-  });
-  const request = { ...race.build(), retainAllFrames: true };
+  const { race, request } = await trialRequest(raceConditions, tested, opponents, seed, gates);
   const prepared = await PreparedRace.create(request);
   let replay;
   try {
@@ -198,6 +246,16 @@ export async function runTrial(raceConditions, tested, opponents, seed, gates) {
     // [skillId, metres, seconds] per activation, for the tested team's runners
     activations: skillActivations(replay, TEAM_SIZE, race.course.distance),
   };
+}
+
+/** The entries of `table` for the skill ids in `ids` (ids it lacks are left for build() to reject). */
+export function skillTableFor(table, ids) {
+  const subset = {};
+  for (const raw of ids) {
+    const id = canonicalSkillId(raw); // the table is keyed by canonical ids ("200541", not "0200541")
+    if (Object.prototype.hasOwnProperty.call(table, id)) subset[id] = table[id];
+  }
+  return subset;
 }
 
 /**
