@@ -3066,6 +3066,7 @@ export const ChampionsMeeting = {
     LIBRA_CUP: "libra_cup",
     LIBRA_CUP_2: "libra_cup_2",
     PISCES_CUP: "pisces_cup",
+    PISCES_CUP_2: "pisces_cup_2",
     SAGITTARIUS_CUP: "sagittarius_cup",
     SAGITTARIUS_CUP_2: "sagittarius_cup_2",
     SCORPIO_CUP: "scorpio_cup",
@@ -3090,6 +3091,7 @@ export const CHAMPIONS_MEETING_LABELS = {
     "libra_cup": "Libra Cup",
     "libra_cup_2": "Libra Cup 2",
     "pisces_cup": "Pisces Cup",
+    "pisces_cup_2": "Pisces Cup 2",
     "sagittarius_cup": "Sagittarius Cup",
     "sagittarius_cup_2": "Sagittarius Cup 2",
     "scorpio_cup": "Scorpio Cup",
@@ -3265,6 +3267,7 @@ export const CHAMPIONS_MEETINGS = {
     "sagittarius_cup_2": ["2026-10-07", 10506, "Winter", "Yielding", "Cloudy", "Midday"],
     "capricorn_cup_2": ["2026-10-27", 10701, "Winter", "Good", "Sunny", "Midday"],
     "aquarius_cup_2": ["2026-11-17", 10611, "Winter", "Soft", "Snowy", "Midday"],
+    "pisces_cup_2": ["2026-12-03", 10504, "Spring", "Good", "Sunny", "Midday"],
 };
 /** Skill IDs defined by the bundled (fallback) engine table, data/skill_data.json. */
 export const BUNDLED_SKILL_IDS = new Set([

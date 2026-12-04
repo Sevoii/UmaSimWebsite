@@ -1544,6 +1544,7 @@ export declare const ChampionsMeeting: {
     readonly LIBRA_CUP: "libra_cup";
     readonly LIBRA_CUP_2: "libra_cup_2";
     readonly PISCES_CUP: "pisces_cup";
+    readonly PISCES_CUP_2: "pisces_cup_2";
     readonly SAGITTARIUS_CUP: "sagittarius_cup";
     readonly SAGITTARIUS_CUP_2: "sagittarius_cup_2";
     readonly SCORPIO_CUP: "scorpio_cup";
