@@ -54,6 +54,13 @@ export function resultsJson({ race, n, poolSize, poolLabel = null, tallies, labe
           averagePlace: interval(meanCi(t.places[k])),
           metresBehindWinner: interval(meanCi(t.distances[k])),
           secondsBehindWinner: interval(meanCi(t.times[k])),
+          ...(t.finalHp?.[k]?.length ? {
+            stamina: {
+              ranOutOfHpRate: t.deaths[k] / t.finalHp[k].length,
+              delayedSpurtRate: t.delayedSpurts[k] / t.finalHp[k].length,
+              finalHp: interval(meanCi(t.finalHp[k])),
+            },
+          } : {}),
           skills: (member.skills ?? []).map((s) => {
             const id = String(typeof s === 'object' ? s.skillId : s);
             return { skillId: id, name: skillLabel(Number(id)), activationRate: (t.skillProcs[k].get(id) ?? 0) / n };
@@ -75,6 +82,58 @@ function downloadResults(run) {
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000); // revoking at once can cancel the download
+}
+
+// ---- stamina: HP ran out, delayed spurts, and the spread of HP left at the finish ----
+const HIST_BINS = 24;
+
+/** A round bin width (1, 2, 2.5 or 5 x 10^n) giving about HIST_BINS bins up to `max`. */
+function niceWidth(max) {
+  const raw = Math.max(max, 1) / HIST_BINS;
+  const power = 10 ** Math.floor(Math.log10(raw));
+  return [1, 2, 2.5, 5, 10].map((m) => m * power).find((w) => w >= raw);
+}
+
+/** A rate with its Wilson interval, as a metric cell. */
+function rateMetric(label, count, n, warn) {
+  const [low, high] = wilsonCi(count, n);
+  return `<div${warn && count ? ' class="uc-result-metric-warn"' : ''}><span>${label}</span><strong>${pct(count / n)}</strong><small>${pct(low)} – ${pct(high)}</small></div>`;
+}
+
+/**
+ * Final-HP histogram: a red bar for races it finished with no HP left, then round-width bins
+ * from 0 up; bar heights are relative to the tallest. Hover (title) gives each bar's numbers.
+ */
+function hpHistogramHtml(values) {
+  if (!values.length) return '';
+  const zero = values.filter((v) => v <= 0).length;
+  const max = Math.max(...values);
+  const width = niceWidth(max);
+  const count = Math.max(1, Math.ceil((max + 1e-9) / width));
+  const bins = new Array(count).fill(0);
+  for (const v of values) if (v > 0) bins[Math.min(count - 1, Math.floor(v / width))]++;
+  const tallest = Math.max(zero, ...bins, 1);
+  const n = values.length;
+  const bar = (c, title, cls = '') => `<span class="${cls}" style="height:${(100 * c / tallest).toFixed(2)}%" title="${esc(title)}: ${c.toLocaleString()} races (${pct(c / n)})"></span>`;
+  const fmt = (x) => (Number.isInteger(x) ? String(x) : x.toFixed(1));
+  return `<div class="uc-hp-hist"><div class="uc-hp-hist-head"><span>HP left at the finish</span><small>median ${fmt(Math.round(median(values)))}</small></div>
+    <div class="uc-hp-hist-bars" role="img" aria-label="Histogram of HP left at the finish">
+      ${bar(zero, '0 HP', 'uc-hp-hist-zero')}${bins.map((c, b) => bar(c, `${fmt(b * width)}–${fmt((b + 1) * width)} HP`)).join('')}
+    </div><div class="uc-hp-hist-axis"><span>0</span><span>${fmt(count * width)}</span></div></div>`;
+}
+
+function median(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/** The stamina block of one runner's results (nothing for runs that didn't record it). */
+function staminaHtml(tally, k, n) {
+  const hp = tally.finalHp?.[k];
+  if (!hp?.length) return '';
+  return `<div class="uc-result-metrics uc-result-stamina">${rateMetric('Ran out of HP', tally.deaths[k], hp.length, true)}${rateMetric('Delayed spurt', tally.delayedSpurts[k], hp.length, true)}<div><span>Final HP</span>${metric(hp)}</div></div>
+    ${hpHistogramHtml(hp)}`;
 }
 
 // ---- where skills activate (per uma), drawn like hakuraku's "Simulator activation positions" ----
@@ -174,6 +233,7 @@ export function renderResults(container, run) {
         <div class="uc-result-runners">${t.team.members.map((m, k) => `<section class="uc-result-runner">
           <div class="uc-result-runner-heading"><img src="${portraitUrl(m)}" alt="" onerror="this.style.visibility='hidden'"><div><h4>${esc(memberName(t.team, k))}</h4><span>${esc(strategyName(m.strategy))}</span></div></div>
           <div class="uc-result-metrics"><div><span>Average place</span>${metric(t.places[k])}</div><div><span>Behind winner</span>${metric(t.distances[k], ' m')}</div><div><span>Finish gap</span>${metric(t.times[k], ' s')}</div></div>
+          ${staminaHtml(t, k, n)}
           <details class="uc-result-skills"${compact ? '' : ' open'}><summary>Skill activations <span>${(m.skills ?? []).length} skills</span></summary>
             <ul>${t.binCount ? axisHtml(t.courseDistance) : ''}${(m.skills ?? []).map((s) => {
               const id = String(typeof s === 'object' ? s.skillId : s);

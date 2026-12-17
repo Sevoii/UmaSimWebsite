@@ -1854,3 +1854,15 @@ button.uc-ed-skill-main:hover span {
 
 /* The suggestion boxes sit outside a modal, so [hidden] must beat display: grid explicitly. */
 .uc-opt-suggest[hidden] { display: none; }
+
+/* Stamina block of a runner's results: HP-out and delayed-spurt rates, then a final-HP histogram. */
+.uc-result-stamina { margin-top: 0; }
+.uc-result-metrics > div.uc-result-metric-warn strong { color: #f87171; }
+.uc-hp-hist { margin: 0 0 14px; background: var(--uc-bg-0); padding: 10px; border-radius: 8px; }
+.uc-hp-hist-head { display: flex; justify-content: space-between; font-size: .65rem; color: var(--uc-text-secondary); margin-bottom: 6px; }
+.uc-hp-hist-head small { font-size: .65rem; font-variant-numeric: tabular-nums; }
+.uc-hp-hist-bars { display: flex; align-items: flex-end; gap: 2px; height: 64px; }
+.uc-hp-hist-bars > span { flex: 1 1 0; min-height: 1px; background: var(--uc-pink-light); border-radius: 2px 2px 0 0; opacity: .85; }
+.uc-hp-hist-bars > span:hover { opacity: 1; }
+.uc-hp-hist-bars > span.uc-hp-hist-zero { background: #f87171; margin-right: 4px; }
+.uc-hp-hist-axis { display: flex; justify-content: space-between; font-size: .6rem; color: var(--uc-text-muted); margin-top: 3px; font-variant-numeric: tabular-nums; }

@@ -178,6 +178,35 @@ function skillActivations(replay, horses, courseDistance) {
   return activations;
 }
 
+/**
+ * Per runner (the first `horses`), how its stamina held up: `finalHp` (HP at the last frame at or
+ * before its finish), `died` (HP hit 0 at some frame before it finished, even if a recovery
+ * skill refilled it later; the engine's hpEmptyOnRace isn't set for every runner) and `delayed`
+ * (it couldn't start its last spurt at full speed at the start of the Late phase: the engine
+ * then reports a planned `lastSpurtStartDistance` instead of -1, or never spurted at all).
+ */
+export function staminaOutcomes(replay, horses) {
+  const results = replay.metadata.results;
+  return Array.from({ length: horses }, (_, i) => {
+    const r = results[i];
+    let finalHp = NaN;
+    let minHp = Infinity;
+    for (let f = 0; f < replay.count; f++) {
+      const [t, values] = replay.frame(f);
+      if (t > r.finishTimeRaw) break;
+      finalHp = values[6 * i + 2];
+      minHp = Math.min(minHp, finalHp);
+    }
+    const plannedSpurt = Number(r.lastSpurtStartDistance);
+    const actualSpurt = Number(r.actualLastSpurtStartDistance);
+    return {
+      finalHp: Math.max(0, finalHp),
+      died: minHp <= 0 || r.hpEmptyOnRace != null,
+      delayed: plannedSpurt >= 0 || !(actualSpurt >= 0),
+    };
+  });
+}
+
 /** Per runner, the skill IDs (as strings) that activated at least once. */
 function activatedSkills(metadata, horseCount) {
   const activated = Array.from({ length: horseCount }, () => new Set());
@@ -245,6 +274,7 @@ export async function runTrial(raceConditions, tested, opponents, seed, gates) {
     skills: skills.slice(0, TEAM_SIZE).map((set) => [...set]),
     // [skillId, metres, seconds] per activation, for the tested team's runners
     activations: skillActivations(replay, TEAM_SIZE, race.course.distance),
+    stamina: staminaOutcomes(replay, TEAM_SIZE),
   };
 }
 
@@ -340,9 +370,14 @@ export class Tally {
     this.distances = Array.from({ length: TEAM_SIZE }, () => []);
     this.times = Array.from({ length: TEAM_SIZE }, () => []);
     this.skillProcs = Array.from({ length: TEAM_SIZE }, () => new Map()); // races each skill activated in
+    // Stamina, per runner: HP left at the finish per trial, and how many trials it ran out of HP
+    // or had to delay its last spurt (staminaOutcomes).
+    this.finalHp = Array.from({ length: TEAM_SIZE }, () => []);
+    this.deaths = new Array(TEAM_SIZE).fill(0);
+    this.delayedSpurts = new Array(TEAM_SIZE).fill(0);
   }
 
-  add({ orders, distances, times, skills, activations }) {
+  add({ orders, distances, times, skills, activations, stamina }) {
     const win = Math.min(...orders) === 0 ? 1 : 0;
     this.wins.push(win);
     this.winCount += win;
@@ -351,6 +386,11 @@ export class Tally {
       this.distances[k].push(distances[k]);
       this.times[k].push(times[k]);
       for (const id of skills[k]) this.skillProcs[k].set(id, (this.skillProcs[k].get(id) ?? 0) + 1);
+      if (stamina?.[k]) {
+        this.finalHp[k].push(stamina[k].finalHp);
+        if (stamina[k].died) this.deaths[k]++;
+        if (stamina[k].delayed) this.delayedSpurts[k]++;
+      }
       if (!this.binCount || !activations) continue;
       const seen = new Set();
       for (const [id, metres] of activations[k]) {
